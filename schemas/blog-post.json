@@ -1,0 +1,11 @@
+{
+  "page_type": "blog-post",
+  "description": "Single blog article (sample-site content/blog/)",
+  "content_subdir": "blog",
+  "index_file": false,
+  "fields": [
+    { "name": "title", "type": "string", "required": true },
+    { "name": "date", "type": "date", "required": true },
+    { "name": "draft", "type": "bool", "required": false, "default": false }
+  ]
+}

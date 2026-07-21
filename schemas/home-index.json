@@ -1,0 +1,9 @@
+{
+  "page_type": "home-index",
+  "description": "Site home page (content/_index.md)",
+  "content_subdir": ".",
+  "index_file": true,
+  "fields": [
+    { "name": "title", "type": "string", "required": true }
+  ]
+}

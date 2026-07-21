@@ -1,0 +1,9 @@
+{
+  "page_type": "section-index-faq",
+  "description": "FAQ landing page (single _index with long body)",
+  "content_subdir": "faq",
+  "index_file": true,
+  "fields": [
+    { "name": "title", "type": "string", "required": true }
+  ]
+}

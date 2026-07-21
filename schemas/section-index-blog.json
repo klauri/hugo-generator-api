@@ -1,0 +1,9 @@
+{
+  "page_type": "section-index-blog",
+  "description": "Blog section list page (_index.md under blog/)",
+  "content_subdir": "blog",
+  "index_file": true,
+  "fields": [
+    { "name": "title", "type": "string", "required": true }
+  ]
+}

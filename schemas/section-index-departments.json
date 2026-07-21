@@ -1,0 +1,9 @@
+{
+  "page_type": "section-index-departments",
+  "description": "Departments section index",
+  "content_subdir": "departments",
+  "index_file": true,
+  "fields": [
+    { "name": "title", "type": "string", "required": true }
+  ]
+}

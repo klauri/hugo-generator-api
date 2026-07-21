@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ block "title" . }}{{ .Title }} | {{ site.Title }}{{ end }}</title>
+</head>
+<body>
+  <header><a href="{{ "/" | relURL }}">{{ site.Title }}</a></header>
+  <main>
+    {{ block "main" . }}{{ end }}
+  </main>
+</body>
+</html>

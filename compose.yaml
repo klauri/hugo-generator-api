@@ -1,0 +1,101 @@
+# Hugo Generator API — full Compose stack (API + R2 publisher)
+#
+# Quick start:
+#   cp .env.example .env   # fill R2_* values
+#   docker compose up -d --build
+#   curl -s http://localhost:8080/health
+#   open http://localhost:8080/swagger
+#   curl -s -X POST http://localhost:8080/api/v1/build
+#   curl -s -X POST http://localhost:8080/api/v1/publish -d '{}'
+#
+# Bind-mount your own Hugo site (content + public + themes):
+#   HUGO_SITE_ROOT=./path/to/site docker compose up -d --build
+#
+# Optional file-based R2 secrets:
+#   docker compose -f compose.yaml -f compose.secrets.yaml up -d --build
+
+name: hugo-generator
+
+networks:
+  hugo-gen:
+    driver: bridge
+
+volumes:
+  # Full Hugo site root (/data/site): content/, public/, themes/, hugo.toml
+  site_data:
+  api_db:
+  theme_library:
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hugo-generator-api:local
+    restart: unless-stopped
+    networks:
+      - hugo-gen
+    ports:
+      - "${API_HOST_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HUGO_GEN_ADDR: ":8080"
+      HUGO_SITE_ROOT: /data/site
+      HUGO_GEN_DB: /data/db/hugo-schemas.db
+      HUGO_GEN_SCHEMAS_DIR: /app/schemas
+      HUGO_GEN_THEMES_DIR: /data/themes
+      HUGO_BINARY: hugo
+      # Always use the in-stack publisher (do not rely on host .env PUBLISH_URL).
+      PUBLISH_URL: http://publisher:8090
+      PUBLISH_TIMEOUT: ${PUBLISH_TIMEOUT:-30m}
+    volumes:
+      - ${HUGO_SITE_ROOT:-site_data}:/data/site
+      - api_db:/data/db
+      - theme_library:/data/themes
+    depends_on:
+      publisher:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  publisher:
+    build:
+      context: ./publisher
+    image: hugo-r2-publisher:local
+    restart: unless-stopped
+    networks:
+      - hugo-gen
+    ports:
+      - "${PUBLISH_HOST_PORT:-8090}:8090"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PUBLISH_MODE: http
+      PUBLISH_LISTEN: ":8090"
+      PUBLISH_SOURCE_PATH: /data/site/public
+      PUBLISH_SYNC_MODE: ${PUBLISH_SYNC_MODE:-replace}
+      PUBLISH_TIMEOUT: ${PUBLISH_TIMEOUT:-30m}
+      PUBLISH_DRY_RUN: ${PUBLISH_DRY_RUN:-0}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_PREFIX: ${R2_PREFIX:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_REGION: ${R2_REGION:-auto}
+    volumes:
+      # Same site volume as api; publisher only needs public/ (whole site mounted read-only).
+      - ${HUGO_SITE_ROOT:-site_data}:/data/site:ro
+    healthcheck:
+      test: ["CMD", "/app/publisher", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

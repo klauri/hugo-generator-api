@@ -1,0 +1,3 @@
+name = "e2e-theme"
+license = "MIT"
+description = "Minimal theme for API end-to-end tests"

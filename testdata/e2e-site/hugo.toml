@@ -1,0 +1,4 @@
+baseURL = 'https://example.test/'
+languageCode = 'en-us'
+title = 'E2E Test Site'
+theme = 'e2e-theme'

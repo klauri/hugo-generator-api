@@ -1,0 +1,7 @@
+{{ define "main" }}
+<section>
+  <h1>{{ .Title | default site.Title }}</h1>
+  {{ .Content }}
+  <p>Posts: {{ len (where site.RegularPages "Section" "blog") }}</p>
+</section>
+{{ end }}

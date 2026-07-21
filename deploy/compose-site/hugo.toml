@@ -1,0 +1,4 @@
+baseURL = 'https://example.test/'
+languageCode = 'en-us'
+title = 'Hugo Generator Site'
+theme = 'compose-theme'

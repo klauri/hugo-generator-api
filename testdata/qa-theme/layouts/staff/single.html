@@ -1,0 +1,9 @@
+{{ define "main" }}
+<article>
+  <h1>{{ .Title }}</h1>
+  {{ with .Params.role }}<p>{{ . }}</p>{{ end }}
+  {{ with .Params.email }}<p>{{ . }}</p>{{ end }}
+  {{ with .Params.departments }}<ul>{{ range . }}<li>{{ . }}</li>{{ end }}</ul>{{ end }}
+  {{ .Content }}
+</article>
+{{ end }}

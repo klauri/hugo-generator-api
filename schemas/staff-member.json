@@ -1,0 +1,17 @@
+{
+  "page_type": "staff-member",
+  "description": "Staff profile with links to one or more departments",
+  "content_subdir": "staff",
+  "index_file": false,
+  "fields": [
+    { "name": "title", "type": "string", "required": true },
+    { "name": "draft", "type": "bool", "required": false, "default": false },
+    {
+      "name": "departments",
+      "type": "ref",
+      "required": false,
+      "ref_page_type": "department-page",
+      "ref_many": true
+    }
+  ]
+}

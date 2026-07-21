@@ -1,0 +1,18 @@
+# Local env / secrets (T4.4)
+.env
+.env.local
+secrets/
+!.gitkeep
+
+# Go / build
+*.exe
+*.test
+*.out
+hugo-schemas.db
+*.db
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

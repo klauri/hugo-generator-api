@@ -1,0 +1,1443 @@
+openapi: 3.0.3
+info:
+  title: Hugo Generator API
+  description: |
+    Registers **page schemas** (JSON) in SQLite and generates Hugo **markdown** under a site’s `content/` tree.
+
+    - **Schemas** define `page_type`, target `content_subdir`, whether the file is `_index.md` or `{slug}.md`, and typed `fields` for YAML front matter.
+    - **Generate** validates `front_matter` against a stored schema and writes `---` YAML + markdown body.
+    - **Generate from records** (`POST /api/v1/generate/from-records`) writes markdown for every **Page** stored in the database for one Schema or for all Schemas.
+    - **Build** (`POST /api/v1/build`) runs the Hugo CLI against `HUGO_SITE_ROOT` and writes `public/`.
+    - **Publish** (`POST /api/v1/publish`) asks the publisher service to sync `public/` to Cloudflare R2 (requires `PUBLISH_URL`).
+    - **Themes:** Import Hugo theme packages into `{HUGO_GEN_THEMES_DIR}/{id}/` via `POST /api/v1/themes/import` (directory, zip, or tar.gz). Metadata is stored in SQLite.
+    - **Versioned data tables:** Saving a schema creates a SQLite table `d_{page_type}_v{n}` whose columns mirror schema fields (`fm_*`), plus `id`, `slug`, `body`, `created_at`. A **structure fingerprint** (field name, type, required) changes only when the shape changes; when it does, the version increments and a **new** table is created. Prior tables and rows are retained.
+    - **Records API** inserts and lists rows in the current (or a historical) version table.
+    - **Reference fields (`type: ref`):** Point to row id(s) in another schema’s current data table. Set `ref_page_type` to the target `page_type` and `ref_many` for a list of ids (e.g. staff belonging to several departments). Values are validated on insert and on `/generate`. On generate, numeric ids are written as target Page **slugs**.
+
+    **Swagger UI:** [`/swagger`](/swagger) — OpenAPI document: [`/openapi.yaml`](/openapi.yaml)
+
+    **Environment (server process):**
+
+    | Variable | Purpose | Default |
+    |----------|---------|---------|
+    | `HUGO_GEN_ADDR` | Listen address | `:8080` |
+    | `HUGO_SITE_ROOT` | Hugo site root (folder that contains `content/`) | `../sample-site` from current working directory |
+    | `HUGO_GEN_SCHEMAS_DIR` | Directory of `*.json` schemas auto-loaded at startup | `./schemas` from CWD |
+    | `HUGO_GEN_DB` | SQLite database file path | `./hugo-schemas.db` from CWD |
+    | `HUGO_GEN_THEMES_DIR` | On-disk Theme library (`{root}/{theme_id}/` Hugo packages) | `./theme-library` from CWD |
+    | `HUGO_BINARY` | Hugo executable for `POST /api/v1/build` | `hugo` on `PATH` |
+    | `PUBLISH_URL` | Publisher base URL for `POST /api/v1/publish` (e.g. `http://publisher:8090`) | _(unset — publish disabled)_ |
+    | `PUBLISH_TIMEOUT` | Client timeout when calling the publisher | `30m` |
+  version: 1.0.0
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:8080
+    description: Local default (override with your host)
+
+tags:
+  - name: Health
+    description: Liveness
+  - name: Schemas
+    description: Schema CRUD and file import
+  - name: Generate
+    description: Write markdown from a schema + payload, or bulk-write from stored Pages
+  - name: Build
+    description: Run the Hugo CLI to produce static files under public/
+  - name: Publish
+    description: Sync build output to Cloudflare R2 via the publisher service
+  - name: Themes
+    description: Import and manage Hugo Theme packages in the theme library
+  - name: Records
+    description: Versioned SQLite rows per schema (Pages)
+  - name: Documentation
+    description: OpenAPI and Swagger UI
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Health check
+      operationId: health
+      responses:
+        '200':
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /swagger:
+    get:
+      tags: [Documentation]
+      summary: Swagger UI
+      description: Browser UI for this API (loads `/openapi.yaml`).
+      operationId: swaggerUi
+      responses:
+        '200':
+          description: HTML page
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /openapi.yaml:
+    get:
+      tags: [Documentation]
+      summary: OpenAPI specification
+      operationId: openApiYaml
+      responses:
+        '200':
+          description: OpenAPI 3 YAML
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+  /api/v1/schemas:
+    get:
+      tags: [Schemas]
+      summary: List all registered schemas
+      operationId: listSchemas
+      responses:
+        '200':
+          description: Schemas with storage metadata (version, data table, fingerprint)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchemaListEnvelope'
+        '500':
+          $ref: '#/components/responses/Error'
+
+    put:
+      tags: [Schemas]
+      summary: Create or replace a schema
+      description: |
+        Body is a full page schema JSON document (same shape as files under `schemas/`).
+        Stored as JSON in SQLite keyed by `page_type`. Ensures a **versioned data table** exists; bumps version when **field structure** (name/type/required) changes.
+      operationId: putSchema
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PageSchema'
+      responses:
+        '200':
+          description: Schema saved; includes version and physical table name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpsertSchemaResult'
+        '400':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/schemas/{pageType}:
+    get:
+      tags: [Schemas]
+      summary: Get one schema by page_type
+      operationId: getSchema
+      parameters:
+        - $ref: '#/components/parameters/PageType'
+      responses:
+        '200':
+          description: Schema definition and storage metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchemaListItem'
+        '404':
+          $ref: '#/components/responses/Error'
+
+    delete:
+      tags: [Schemas]
+      summary: Remove a schema
+      description: |
+        Removes a schema definition from the system.
+
+        - **`mode=archive`** (default): Deletes the schema metadata and registry entries but **keeps** the versioned data tables in SQLite. You can re-import the schema later and the data will still be available.
+        - **`mode=delete`**: Deletes the schema metadata **and drops all versioned data tables**. All records are permanently lost.
+
+        Returns `409 Conflict` if other schemas have `ref` fields pointing at this schema.
+      operationId: deleteSchema
+      parameters:
+        - $ref: '#/components/parameters/PageType'
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [archive, delete]
+            default: archive
+          description: >
+            `archive` keeps data tables intact; `delete` drops them permanently
+      responses:
+        '200':
+          description: Schema removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteSchemaResult'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: Schema is referenced by other schemas
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/schemas/import:
+    post:
+      tags: [Schemas]
+      summary: Import schema from a JSON file
+      description: |
+        Reads a file **relative to the configured schemas directory** (e.g. `blog-post.json`).
+        Server rejects paths that escape that directory.
+      operationId: importSchema
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportRequest'
+      responses:
+        '200':
+          description: Schema imported (includes version / table when applicable)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/generate:
+    post:
+      tags: [Generate]
+      summary: Generate a Hugo markdown page
+      description: |
+        Loads the schema for `page_type`, validates and coerces `front_matter` fields, then writes:
+
+        - **Section / branch index:** `content/{content_subdir}/_index.md` when `index_file` is true.
+        - **Regular page:** `content/{content_subdir}/{slug}.md` when `index_file` is false (`slug` required).
+
+        Body is standard markdown after the closing `---` of the front matter.
+
+        **Ref fields:** numeric ids are resolved to target Page slugs before the file is written.
+      operationId: generatePage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenerateRequest'
+            examples:
+              blogPost:
+                summary: Blog post
+                value:
+                  page_type: blog-post
+                  slug: announce-earth-day
+                  front_matter:
+                    title: Earth day cleanup — volunteer tomorrow
+                    date: '2026-04-03'
+                    draft: false
+                  body: >-
+                    Meet at 9 a.m. at the north entrance. Gloves and bags provided.
+      responses:
+        '200':
+          description: File written on disk
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/generate/from-records:
+    post:
+      tags: [Generate]
+      summary: Bulk-generate Hugo markdown from stored Pages
+      description: |
+        Loads **Page** records from the database and writes Hugo markdown files under `content/`.
+
+        - Omit `page_type` (or send `{}`) to generate for **all** registered Schemas.
+        - Set `page_type` to limit generation to one Schema.
+
+        Each record becomes one file (`{slug}.md` or `_index.md` per Schema). **Ref fields** with numeric
+        ids are resolved to target Page **slugs** before writing (so themes can use values like
+        `departments: [programs]`). String slug values are left as-is. Partial success is reported when
+        some Pages write and others fail.
+      operationId: generateFromRecords
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenerateFromRecordsRequest'
+            examples:
+              allSchemas:
+                summary: Entire site (all Schemas)
+                value: {}
+              oneSchema:
+                summary: One page type
+                value:
+                  page_type: blog-post
+      responses:
+        '200':
+          description: All requested Pages written, or partial success / noop
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateFromRecordsResponse'
+        '400':
+          description: No Pages written and at least one error occurred
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateFromRecordsResponse'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/build:
+    post:
+      tags: [Build]
+      summary: Run Hugo to build the static site
+      description: |
+        Invokes the Hugo CLI in `HUGO_SITE_ROOT` (the configured site root) and writes output to `public/`.
+
+        Requires `hugo` on the server `PATH`, or set `HUGO_BINARY` to an absolute path.
+      operationId: buildSite
+      responses:
+        '200':
+          description: Hugo completed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BuildResponse'
+        '400':
+          description: Hugo missing, failed, or site root invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BuildErrorResponse'
+
+  /api/v1/publish:
+    post:
+      tags: [Publish]
+      summary: Publish build output to Cloudflare R2
+      description: |
+        Asks the **publisher** container/service to sync the Hugo build output directory to R2.
+
+        - Requires `PUBLISH_URL` (publisher base URL, e.g. `http://publisher:8090` in Compose).
+        - Credentials stay on the publisher (`R2_*` env / secrets); they are **not** accepted in this request.
+        - Validates that `{HUGO_SITE_ROOT}/public` (or `source_path`) is a non-empty directory before calling the publisher.
+        - Optional JSON body overrides `sync_mode` / destination fields; omit the body to use publisher defaults.
+
+        See `docs/PUBLISH.md` and the publisher `POST /v1/publish` contract.
+      operationId: publishSite
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishRequest'
+            examples:
+              defaults:
+                summary: Use publisher env defaults
+                value: {}
+              mirror:
+                summary: Mirror sync with prefix override
+                value:
+                  sync_mode: mirror
+                  destination:
+                    prefix: sites/demo/
+      responses:
+        '200':
+          description: Publisher reported success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishResponse'
+        '400':
+          description: Invalid body or empty/missing local build output
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishErrorResponse'
+        '409':
+          description: Publisher already running a sync
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishErrorResponse'
+        '502':
+          description: Publisher unreachable or sync failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishErrorResponse'
+        '503':
+          description: "PUBLISH_URL is not configured"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/themes/import:
+    post:
+      tags: [Themes]
+      summary: Import a Theme into the library
+      description: |
+        Copies a Hugo theme package into `{HUGO_GEN_THEMES_DIR}/{id}/` and registers metadata in SQLite.
+
+        **JSON body:** provide `source_path` to a directory, `.zip`, or `.tar.gz` / `.tgz` on the server filesystem.
+        Archives that wrap the theme in a single root folder are unwrapped automatically.
+
+        **multipart/form-data:** fields `id`, optional `name` / `version` / `source` / `replace`, and file field `file`
+        (zip or tar.gz upload).
+
+        For git-based themes, clone the repo locally first, then pass the theme directory as `source_path`.
+      operationId: importTheme
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportThemeRequest'
+            examples:
+              fromDirectory:
+                value:
+                  id: site-theme
+                  source_path: /path/to/cloned/theme
+                  replace: false
+          multipart/form-data:
+            schema:
+              type: object
+              required: [id, file]
+              properties:
+                id:
+                  type: string
+                name:
+                  type: string
+                version:
+                  type: string
+                source:
+                  type: string
+                replace:
+                  type: string
+                  description: "`true` or `1` to overwrite"
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '201':
+          description: Theme imported and metadata saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportThemeResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: Theme id already exists and replace was not set
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/responses/Error'
+
+  /api/v1/themes:
+    get:
+      tags: [Themes]
+      summary: List imported Themes
+      operationId: listThemes
+      responses:
+        '200':
+          description: Themes plus currently selected theme id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThemeListEnvelope'
+        '500':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/themes/selected:
+    get:
+      tags: [Themes]
+      summary: Get the Theme selected for the active site
+      operationId: getSelectedTheme
+      responses:
+        '200':
+          description: Selected theme metadata (theme may be null)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SelectedThemeResponse'
+
+  /api/v1/themes/{themeId}:
+    get:
+      tags: [Themes]
+      summary: Get one Theme by id
+      operationId: getTheme
+      parameters:
+        - $ref: '#/components/parameters/ThemeId'
+      responses:
+        '200':
+          description: Theme metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThemeGetResponse'
+        '404':
+          $ref: '#/components/responses/Error'
+    delete:
+      tags: [Themes]
+      summary: Delete Theme metadata
+      description: |
+        Removes the Theme from SQLite. If it was selected, selection is cleared.
+        Pass `purge=true` to also delete files under the Theme library.
+      operationId: deleteTheme
+      parameters:
+        - $ref: '#/components/parameters/ThemeId'
+        - name: purge
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteThemeResponse'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/themes/{themeId}/select:
+    post:
+      tags: [Themes]
+      summary: Select a Theme for the active Hugo site
+      description: |
+        Copies the Theme into `{HUGO_SITE_ROOT}/themes/{themeId}/` and sets `theme` in the site
+        Hugo config (`hugo.toml` / `config.yaml`, etc.). Persists selection in SQLite.
+      operationId: selectTheme
+      parameters:
+        - $ref: '#/components/parameters/ThemeId'
+      responses:
+        '200':
+          description: Theme selected and applied to the site
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SelectThemeResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/themes/{themeId}/signals:
+    get:
+      tags: [Themes]
+      summary: Scan Theme for Schema signals
+      description: |
+        Inspects archetypes, example content (if present), and layout templates for front-matter
+        signals (`.Params.*`, `.Title`, etc.). Used as input for suggested Schemas (G3).
+      operationId: scanThemeSignals
+      parameters:
+        - $ref: '#/components/parameters/ThemeId'
+      responses:
+        '200':
+          description: Raw schema signals
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [theme_id, signals]
+                properties:
+                  theme_id:
+                    type: string
+                  signals:
+                    type: object
+                    additionalProperties: true
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/themes/{themeId}/suggest-schemas:
+    get:
+      tags: [Themes]
+      summary: Preview suggested Schemas for a Theme
+      description: |
+        Scans the Theme and returns **proposed** PageSchema JSON documents without writing them
+        to the Schema registry. Use this to review inferences before apply (T3.4).
+
+        Each item includes `already_exists` when a Schema with the same `page_type` is already registered.
+        Pass `include_signals=true` to also return the raw scan output.
+      operationId: suggestThemeSchemas
+      parameters:
+        - $ref: '#/components/parameters/ThemeId'
+        - name: include_signals
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Suggested schemas (preview only)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuggestSchemasResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/themes/{themeId}/apply-schemas:
+    post:
+      tags: [Themes]
+      summary: Apply suggested Schemas from a Theme
+      description: |
+        Regenerates Schema suggestions for the Theme and upserts them into the Schema registry.
+
+        **Conflict policy (`on_conflict`):**
+        - `skip` (default) — leave existing `page_type` schemas unchanged
+        - `overwrite` — upsert suggestions (may bump data-table version when field shape changes)
+        - `fail` — if any suggested `page_type` already exists, return `409` and apply nothing
+
+        Optional `page_types` limits which suggestions are considered.
+      operationId: applyThemeSchemas
+      parameters:
+        - $ref: '#/components/parameters/ThemeId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApplyThemeSchemasRequest'
+            examples:
+              skipConflicts:
+                value:
+                  on_conflict: skip
+              overwriteAll:
+                value:
+                  on_conflict: overwrite
+              onlyStaff:
+                value:
+                  on_conflict: overwrite
+                  page_types: [staff-member]
+      responses:
+        '200':
+          description: Suggestions applied (or skipped per policy)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplyThemeSchemasResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: Conflicts exist and on_conflict=fail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplyThemeSchemasConflictResponse'
+
+  /api/v1/data/{pageType}/registry:
+    get:
+      tags: [Records]
+      summary: List version → SQLite table mappings
+      description: Returns every registered version for this `page_type` (for reading historical tables).
+      operationId: listRegistry
+      parameters:
+        - $ref: '#/components/parameters/PageType'
+      responses:
+        '200':
+          description: Version registry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistryEnvelope'
+        '400':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/data/{pageType}/records:
+    get:
+      tags: [Records]
+      summary: List records (current or historical version)
+      operationId: listRecords
+      parameters:
+        - $ref: '#/components/parameters/PageType'
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+          description: Optional schema version; omit for **current** table
+      responses:
+        '200':
+          description: Rows from the data table (dynamic columns include `fm_*`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordListEnvelope'
+        '400':
+          $ref: '#/components/responses/Error'
+
+    post:
+      tags: [Records]
+      summary: Insert a record
+      description: Validates `front_matter` against the schema and inserts into the **current** version table.
+      operationId: createRecord
+      parameters:
+        - $ref: '#/components/parameters/PageType'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordRequest'
+      responses:
+        '201':
+          description: Inserted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordCreatedResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/data/{pageType}/records/{id}:
+    get:
+      tags: [Records]
+      summary: Get one record by id
+      operationId: getRecord
+      parameters:
+        - $ref: '#/components/parameters/PageType'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+          description: Optional schema version; omit for **current** table
+      responses:
+        '200':
+          description: Row as key/value (dynamic keys)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+components:
+  parameters:
+    PageType:
+      name: pageType
+      in: path
+      required: true
+      description: Schema id (same as `page_type` in JSON)
+      schema:
+        type: string
+        example: blog-post
+
+    ThemeId:
+      name: themeId
+      in: path
+      required: true
+      description: Theme id (library directory name)
+      schema:
+        type: string
+        example: site-theme
+
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    FieldDef:
+      type: object
+      required: [name, type, required]
+      properties:
+        name:
+          type: string
+          description: Front matter key
+          example: title
+        type:
+          type: string
+          enum: [string, date, bool, int, ref]
+          description: |
+            - **string** — any string (JSON string coerced for numbers)
+            - **date** — `YYYY-MM-DD`
+            - **bool**
+            - **int**
+            - **ref** — foreign key to another schema’s record id (`ref_page_type` required); use `ref_many` for an array of ids
+        required:
+          type: boolean
+        default:
+          description: JSON value matching `type` (optional)
+          oneOf:
+            - type: string
+            - type: boolean
+            - type: integer
+            - type: number
+            - type: array
+        ref_page_type:
+          type: string
+          description: Target schema `page_type` when `type` is `ref`
+          example: department-page
+        ref_many:
+          type: boolean
+          description: If true, value is a JSON array of integer ids; if false, a single id
+
+    PageSchema:
+      type: object
+      required: [page_type, content_subdir, index_file, fields]
+      properties:
+        page_type:
+          type: string
+          description: Unique id for this schema (used in `/generate`)
+          example: blog-post
+        description:
+          type: string
+          example: Single post in the Blog section
+        content_subdir:
+          type: string
+          description: Path segment under `content/` (no slashes, no `..`)
+          example: blog
+        index_file:
+          type: boolean
+          description: If true, filename is always `_index.md`; otherwise `{slug}.md`
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldDef'
+
+    SchemaListEnvelope:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SchemaListItem'
+
+    SchemaListItem:
+      type: object
+      required: [schema, version]
+      properties:
+        schema:
+          $ref: '#/components/schemas/PageSchema'
+        version:
+          type: integer
+          description: Current schema/storage version
+        data_table:
+          type: string
+          description: SQLite table name for this version (e.g. `d_blog_post_v2`)
+        structure_fingerprint:
+          type: string
+          description: SHA-256 hex of canonical field list (name, type, required)
+
+    UpsertSchemaResult:
+      type: object
+      required: [page_type, version, data_table, new_version_created]
+      properties:
+        page_type:
+          type: string
+        version:
+          type: integer
+        data_table:
+          type: string
+        new_version_created:
+          type: boolean
+          description: True if a new physical table was created (first save or field-structure change)
+
+    ImportRequest:
+      type: object
+      required: [file]
+      properties:
+        file:
+          type: string
+          description: Filename relative to schemas dir
+          example: blog-post.json
+
+    ImportResponse:
+      type: object
+      required: [page_type, status, file, version, data_table, new_version_created]
+      properties:
+        page_type:
+          type: string
+        status:
+          type: string
+          example: imported
+        file:
+          type: string
+        version:
+          type: integer
+        data_table:
+          type: string
+        new_version_created:
+          type: boolean
+
+    RegistryEntry:
+      type: object
+      required: [page_type, version, sqlite_table, structure_fingerprint, created_at]
+      properties:
+        page_type:
+          type: string
+        version:
+          type: integer
+        sqlite_table:
+          type: string
+        structure_fingerprint:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    RegistryEnvelope:
+      type: object
+      required: [page_type, versions]
+      properties:
+        page_type:
+          type: string
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/RegistryEntry'
+
+    RecordRequest:
+      type: object
+      required: [front_matter]
+      properties:
+        slug:
+          type: string
+          description: Optional slug (e.g. for non-index Hugo pages)
+        front_matter:
+          type: object
+          additionalProperties: true
+        body:
+          type: string
+          description: Markdown body stored in the row
+
+    RecordListEnvelope:
+      type: object
+      required: [page_type, records]
+      properties:
+        page_type:
+          type: string
+        records:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+
+    RecordCreatedResponse:
+      type: object
+      required: [id, page_type, status]
+      properties:
+        id:
+          type: integer
+          format: int64
+        page_type:
+          type: string
+        status:
+          type: string
+          example: inserted
+
+    GenerateRequest:
+      type: object
+      required: [page_type, front_matter]
+      properties:
+        page_type:
+          type: string
+          description: Must match a registered schema
+          example: blog-post
+        slug:
+          type: string
+          description: Required when schema has `index_file` false
+          example: my-post
+        front_matter:
+          type: object
+          additionalProperties: true
+          description: Keys must cover required schema fields; values are coerced to declared types
+        body:
+          type: string
+          description: Markdown after front matter (optional)
+
+    DeleteSchemaResult:
+      type: object
+      required: [page_type, mode]
+      properties:
+        page_type:
+          type: string
+        mode:
+          type: string
+          enum: [archive, delete]
+        tables_dropped:
+          type: array
+          items:
+            type: string
+          description: Tables dropped (only when mode is `delete`)
+        tables_kept:
+          type: array
+          items:
+            type: string
+          description: Tables preserved (only when mode is `archive`)
+
+    GenerateResponse:
+      type: object
+      required: [path, status]
+      properties:
+        path:
+          type: string
+          description: Absolute path to written file
+        status:
+          type: string
+          example: written
+
+    GenerateFromRecordsRequest:
+      type: object
+      properties:
+        page_type:
+          type: string
+          description: Optional. When set, only Pages for this Schema are written. When omitted, all Schemas are processed.
+          example: blog-post
+
+    GenerateFromRecordsResponse:
+      type: object
+      required: [status, pages_written, error_count, written, errors]
+      properties:
+        status:
+          type: string
+          enum: [written, partial, failed, noop]
+          description: |
+            `written` — all Pages succeeded;
+            `partial` — some succeeded with errors;
+            `failed` — none succeeded (HTTP 400);
+            `noop` — no Pages found to write
+        pages_written:
+          type: integer
+        error_count:
+          type: integer
+        written:
+          type: array
+          items:
+            $ref: '#/components/schemas/GenerateWrittenItem'
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/GenerateErrorItem'
+
+    GenerateWrittenItem:
+      type: object
+      required: [page_type, id, path]
+      properties:
+        page_type:
+          type: string
+        id:
+          type: integer
+          format: int64
+        slug:
+          type: string
+        path:
+          type: string
+
+    GenerateErrorItem:
+      type: object
+      required: [page_type, error]
+      properties:
+        page_type:
+          type: string
+        id:
+          type: integer
+          format: int64
+        error:
+          type: string
+
+    BuildResponse:
+      type: object
+      required: [status, site_root, exit_code, public_dir]
+      properties:
+        status:
+          type: string
+          example: built
+        site_root:
+          type: string
+        exit_code:
+          type: integer
+          example: 0
+        stdout:
+          type: string
+        stderr:
+          type: string
+        public_dir:
+          type: string
+        duration:
+          type: string
+          example: 312ms
+
+    BuildErrorResponse:
+      type: object
+      required: [status, error]
+      properties:
+        status:
+          type: string
+          example: failed
+        error:
+          type: string
+        site_root:
+          type: string
+        exit_code:
+          type: integer
+        stdout:
+          type: string
+        stderr:
+          type: string
+        public_dir:
+          type: string
+        duration:
+          type: string
+
+    PublishRequest:
+      type: object
+      description: Optional overrides; credentials are never accepted here
+      properties:
+        source_kind:
+          type: string
+          enum: [local]
+          description: Only `local` is supported until T4.6
+        source_path:
+          type: string
+          description: Optional; forwarded to the publisher when set. Prefer publisher `PUBLISH_SOURCE_PATH` in Compose.
+        sync_mode:
+          type: string
+          enum: [replace, mirror]
+        destination:
+          type: object
+          properties:
+            bucket:
+              type: string
+            prefix:
+              type: string
+            endpoint:
+              type: string
+            region:
+              type: string
+
+    PublishResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: published
+        sync_mode:
+          type: string
+        source_path:
+          type: string
+        bucket:
+          type: string
+        prefix:
+          type: string
+        uploaded:
+          type: integer
+        deleted:
+          type: integer
+        duration:
+          type: string
+          example: 2s
+        publisher_url:
+          type: string
+        error:
+          type: string
+
+    PublishErrorResponse:
+      type: object
+      required: [status, error]
+      properties:
+        status:
+          type: string
+          example: failed
+        error:
+          type: string
+        source_path:
+          type: string
+        sync_mode:
+          type: string
+        bucket:
+          type: string
+        prefix:
+          type: string
+        duration:
+          type: string
+        publisher_url:
+          type: string
+
+    ImportThemeRequest:
+      type: object
+      required: [id, source_path]
+      properties:
+        id:
+          type: string
+          description: Theme id (library directory name); lowercase `[a-z0-9][a-z0-9_-]*`
+          example: site-theme
+        name:
+          type: string
+          description: Display name (defaults to theme.toml name or id)
+        version:
+          type: string
+        source_path:
+          type: string
+          description: Server path to a theme directory, .zip, or .tar.gz
+        source:
+          type: string
+          description: Origin label stored in metadata (defaults to source_path)
+        replace:
+          type: boolean
+          description: Overwrite existing theme id
+          default: false
+
+    ImportThemeResponse:
+      type: object
+      required: [status, theme]
+      properties:
+        status:
+          type: string
+          example: imported
+        theme:
+          $ref: '#/components/schemas/ThemeMeta'
+
+    ThemeMeta:
+      type: object
+      required: [id, name, storage_backend, storage_uri, imported_at]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        version:
+          type: string
+        source:
+          type: string
+        storage_backend:
+          type: string
+          enum: [local, s3]
+        storage_uri:
+          type: string
+        imported_at:
+          type: string
+        updated_at:
+          type: string
+
+    ThemeListEnvelope:
+      type: object
+      required: [items, selected_theme]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ThemeMeta'
+        selected_theme:
+          type: string
+          description: Currently selected theme id (empty if none)
+
+    ThemeGetResponse:
+      type: object
+      required: [theme, selected]
+      properties:
+        theme:
+          $ref: '#/components/schemas/ThemeMeta'
+        selected:
+          type: boolean
+
+    SelectedThemeResponse:
+      type: object
+      required: [selected_theme]
+      properties:
+        selected_theme:
+          type: string
+        theme:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/ThemeMeta'
+
+    SelectThemeResponse:
+      type: object
+      required: [status, theme, config_path, site_theme]
+      properties:
+        status:
+          type: string
+          example: selected
+        theme:
+          $ref: '#/components/schemas/ThemeMeta'
+        config_path:
+          type: string
+          description: Hugo config file that was updated
+        site_theme:
+          type: string
+          description: Path to themes/{id} under the site root
+
+    DeleteThemeResponse:
+      type: object
+      required: [status, id]
+      properties:
+        status:
+          type: string
+          example: deleted
+        id:
+          type: string
+        files_removed:
+          type: boolean
+        cleared_selection:
+          type: boolean
+
+    SuggestSchemasResponse:
+      type: object
+      required: [theme_id, status, schemas, count, conflict_count, conflicts]
+      properties:
+        theme_id:
+          type: string
+        status:
+          type: string
+          example: preview
+        schemas:
+          type: array
+          items:
+            $ref: '#/components/schemas/SuggestedSchemaItem'
+        count:
+          type: integer
+        conflict_count:
+          type: integer
+        conflicts:
+          type: array
+          items:
+            type: string
+          description: page_type values that already exist in the registry
+        signals:
+          type: object
+          additionalProperties: true
+          description: Present only when include_signals=true
+
+    SuggestedSchemaItem:
+      allOf:
+        - $ref: '#/components/schemas/PageSchema'
+        - type: object
+          required: [already_exists]
+          properties:
+            already_exists:
+              type: boolean
+              description: True if a Schema with this page_type is already registered
+
+    ApplyThemeSchemasRequest:
+      type: object
+      properties:
+        on_conflict:
+          type: string
+          enum: [skip, overwrite, fail]
+          default: skip
+        page_types:
+          type: array
+          items:
+            type: string
+          description: Optional filter; when set, only these suggested page_types are applied
+
+    ApplyThemeSchemasResponse:
+      type: object
+      required: [status, theme_id, on_conflict, applied]
+      properties:
+        status:
+          type: string
+          example: applied
+        theme_id:
+          type: string
+        on_conflict:
+          type: string
+        applied:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApplySchemaAction'
+        created_count:
+          type: integer
+        updated_count:
+          type: integer
+        skipped_count:
+          type: integer
+        skipped:
+          type: array
+          items:
+            type: string
+
+    ApplySchemaAction:
+      type: object
+      required: [page_type, action]
+      properties:
+        page_type:
+          type: string
+        action:
+          type: string
+          enum: [created, updated, skipped]
+        version:
+          type: integer
+        data_table:
+          type: string
+        new_version_created:
+          type: boolean
+
+    ApplyThemeSchemasConflictResponse:
+      type: object
+      required: [status, theme_id, error, conflicts]
+      properties:
+        status:
+          type: string
+          example: conflict
+        theme_id:
+          type: string
+        error:
+          type: string
+        conflicts:
+          type: array
+          items:
+            type: string

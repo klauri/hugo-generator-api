@@ -1,0 +1,3 @@
+name = "QA Theme"
+license = "MIT"
+description = "Sample theme for manual QA of schema suggestion (T3.6)"

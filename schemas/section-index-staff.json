@@ -1,0 +1,9 @@
+{
+  "page_type": "section-index-staff",
+  "description": "Staff directory section index",
+  "content_subdir": "staff",
+  "index_file": true,
+  "fields": [
+    { "name": "title", "type": "string", "required": true }
+  ]
+}

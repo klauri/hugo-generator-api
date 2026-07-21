@@ -1,0 +1,10 @@
+{
+  "page_type": "department-page",
+  "description": "Single department overview page",
+  "content_subdir": "departments",
+  "index_file": false,
+  "fields": [
+    { "name": "title", "type": "string", "required": true },
+    { "name": "draft", "type": "bool", "required": false, "default": false }
+  ]
+}
