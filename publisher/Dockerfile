@@ -24,6 +24,7 @@ ENV PUBLISH_SOURCE_PATH=/data/site/public \
     R2_REGION=auto
 
 EXPOSE 8090
-VOLUME ["/data/site/public"]
+# Do not declare VOLUME on /data/site/public — it creates an anonymous volume that
+# shadows the shared site mount from Compose and makes publish see an empty tree.
 
 ENTRYPOINT ["/app/entrypoint.sh"]

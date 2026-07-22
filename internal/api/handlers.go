@@ -25,6 +25,8 @@ type Handler struct {
 	SchemasDir  string
 	ThemesDir   string // on-disk Theme library root (HUGO_GEN_THEMES_DIR)
 	Publish     *publish.Client
+	PreviewDir  string // PREVIEW_DIR — copy of public/ for nginx
+	PreviewURL  string // PREVIEW_URL — browser-facing preview base URL
 	openAPISpec []byte
 	swaggerHTML []byte
 }
@@ -58,6 +60,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/generate/from-records", h.generateFromRecords)
 	mux.HandleFunc("POST /api/v1/build", h.buildSite)
 	mux.HandleFunc("POST /api/v1/publish", h.publishSite)
+	mux.HandleFunc("GET /api/v1/preview", h.getPreview)
+	mux.HandleFunc("POST /api/v1/preview", h.refreshPreview)
 
 	mux.HandleFunc("POST /api/v1/themes/import", h.importTheme)
 	mux.HandleFunc("GET /api/v1/themes", h.listThemes)
@@ -377,8 +381,8 @@ func (h *Handler) buildSite(w http.ResponseWriter, r *http.Request) {
 	res, err := build.RunHugo(ctx, h.SiteRoot)
 	if err != nil {
 		payload := map[string]any{
-			"status":  "failed",
-			"error":   err.Error(),
+			"status":    "failed",
+			"error":     err.Error(),
 			"site_root": h.SiteRoot,
 		}
 		if res != nil {
@@ -391,7 +395,7 @@ func (h *Handler) buildSite(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, payload)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"status":     "built",
 		"site_root":  h.SiteRoot,
 		"exit_code":  res.ExitCode,
@@ -399,7 +403,11 @@ func (h *Handler) buildSite(w http.ResponseWriter, r *http.Request) {
 		"stderr":     res.Stderr,
 		"public_dir": res.Public,
 		"duration":   res.Duration,
-	})
+	}
+	if prev := h.syncPreviewAfterBuild(res.Public); prev != nil {
+		payload["preview"] = prev
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 type recordBody struct {

@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/static-site-builder/hugo-generator-api/internal/api"
 	"github.com/static-site-builder/hugo-generator-api/internal/openapi"
+	"github.com/static-site-builder/hugo-generator-api/internal/preview"
 	"github.com/static-site-builder/hugo-generator-api/internal/store"
 )
 
@@ -77,6 +79,20 @@ func main() {
 	}
 
 	h := api.NewHandler(st, siteRoot, schemasDir, themesDir, os.Getenv("PUBLISH_URL"), openapi.Spec, openapi.SwaggerHTML)
+	if previewDir := strings.TrimSpace(os.Getenv("PREVIEW_DIR")); previewDir != "" {
+		absPreview, err := filepath.Abs(previewDir)
+		if err != nil {
+			log.Fatal("PREVIEW_DIR: ", err)
+		}
+		if err := os.MkdirAll(absPreview, 0o755); err != nil {
+			log.Fatal("PREVIEW_DIR: ", err)
+		}
+		h.PreviewDir = absPreview
+		h.PreviewURL = strings.TrimSpace(os.Getenv("PREVIEW_URL"))
+		if err := preview.EnsurePlaceholder(absPreview); err != nil {
+			log.Println("preview placeholder:", err)
+		}
+	}
 	mux := http.NewServeMux()
 	h.Register(mux)
 
@@ -100,7 +116,14 @@ func main() {
 	if pubURL == "" {
 		pubURL = "(unset — POST /api/v1/publish disabled)"
 	}
-	log.Printf("Hugo Generator API listening on %s (site root: %s, schemas: %s, themes: %s, db: %s, publish: %s)", addr, siteRoot, schemasDir, themesDir, absDB, pubURL)
+	previewInfo := "(disabled)"
+	if h.PreviewDir != "" {
+		previewInfo = h.PreviewDir
+		if h.PreviewURL != "" {
+			previewInfo += " → " + h.PreviewURL
+		}
+	}
+	log.Printf("Hugo Generator API listening on %s (site root: %s, schemas: %s, themes: %s, db: %s, publish: %s, preview: %s)", addr, siteRoot, schemasDir, themesDir, absDB, pubURL, previewInfo)
 	log.Printf("Swagger UI: http://localhost%s/swagger (or your host)", addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)

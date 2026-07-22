@@ -171,8 +171,10 @@ curl -s -X POST http://localhost:8080/api/v1/publish -d '{}'
 | Compose piece | Role |
 |---------------|------|
 | Service `api` | Generator API + Hugo CLI (`:8080`); `PUBLISH_URL=http://publisher:8090` |
+| Service `preview` | nginx serving mirrored build output (`:8081`) |
 | Service `publisher` | R2 sync HTTP server (`:8090`) |
 | Volume `site_data` | Shared Hugo site (`content/`, `public/`, `themes/`) |
+| Volume `preview_data` | Snapshot of `public/` for nginx (`PREVIEW_DIR`) |
 | Volumes `api_db`, `theme_library` | SQLite DB and Theme library |
 | `HUGO_SITE_ROOT` | Optional host path bind-mount instead of `site_data` |
 | Network `hugo-gen` | Internal DNS between api ↔ publisher |

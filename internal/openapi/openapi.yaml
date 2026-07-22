@@ -7,7 +7,8 @@ info:
     - **Schemas** define `page_type`, target `content_subdir`, whether the file is `_index.md` or `{slug}.md`, and typed `fields` for YAML front matter.
     - **Generate** validates `front_matter` against a stored schema and writes `---` YAML + markdown body.
     - **Generate from records** (`POST /api/v1/generate/from-records`) writes markdown for every **Page** stored in the database for one Schema or for all Schemas.
-    - **Build** (`POST /api/v1/build`) runs the Hugo CLI against `HUGO_SITE_ROOT` and writes `public/`.
+    - **Build** (`POST /api/v1/build`) runs the Hugo CLI against `HUGO_SITE_ROOT` and writes `public/`. When `PREVIEW_DIR` is set, the build output is also copied to the preview volume for nginx.
+    - **Preview** (`GET` / `POST /api/v1/preview`) reports or refreshes the static preview served by the Compose `preview` nginx (default http://localhost:8081).
     - **Publish** (`POST /api/v1/publish`) asks the publisher service to sync `public/` to Cloudflare R2 (requires `PUBLISH_URL`).
     - **Themes:** Import Hugo theme packages into `{HUGO_GEN_THEMES_DIR}/{id}/` via `POST /api/v1/themes/import` (directory, zip, or tar.gz). Metadata is stored in SQLite.
     - **Versioned data tables:** Saving a schema creates a SQLite table `d_{page_type}_v{n}` whose columns mirror schema fields (`fm_*`), plus `id`, `slug`, `body`, `created_at`. A **structure fingerprint** (field name, type, required) changes only when the shape changes; when it does, the version increments and a **new** table is created. Prior tables and rows are retained.
@@ -28,6 +29,8 @@ info:
     | `HUGO_BINARY` | Hugo executable for `POST /api/v1/build` | `hugo` on `PATH` |
     | `PUBLISH_URL` | Publisher base URL for `POST /api/v1/publish` (e.g. `http://publisher:8090`) | _(unset — publish disabled)_ |
     | `PUBLISH_TIMEOUT` | Client timeout when calling the publisher | `30m` |
+    | `PREVIEW_DIR` | Directory to mirror `public/` into for the preview nginx | _(unset — preview sync disabled)_ |
+    | `PREVIEW_URL` | Browser URL for the preview site (returned in API responses) | _(optional)_ |
   version: 1.0.0
   license:
     name: MIT
@@ -45,6 +48,8 @@ tags:
     description: Write markdown from a schema + payload, or bulk-write from stored Pages
   - name: Build
     description: Run the Hugo CLI to produce static files under public/
+  - name: Preview
+    description: Sync and inspect the static site preview (nginx shared volume)
   - name: Publish
     description: Sync build output to Cloudflare R2 via the publisher service
   - name: Themes
@@ -315,6 +320,9 @@ paths:
         Invokes the Hugo CLI in `HUGO_SITE_ROOT` (the configured site root) and writes output to `public/`.
 
         Requires `hugo` on the server `PATH`, or set `HUGO_BINARY` to an absolute path.
+
+        When `PREVIEW_DIR` is set, a successful build also mirrors `public/` into the preview directory
+        (served by the Compose `preview` nginx at `PREVIEW_URL`).
       operationId: buildSite
       responses:
         '200':
@@ -329,6 +337,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BuildErrorResponse'
+
+  /api/v1/preview:
+    get:
+      tags: [Preview]
+      summary: Preview status
+      description: |
+        Returns whether the preview directory has content and the browser URL (`PREVIEW_URL`).
+        Open that URL to view the static site (Compose service `preview` on port 8081 by default).
+      operationId: getPreview
+      responses:
+        '200':
+          description: Preview status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreviewStatus'
+    post:
+      tags: [Preview]
+      summary: Refresh preview from current public/
+      description: |
+        Mirrors `{HUGO_SITE_ROOT}/public` into `PREVIEW_DIR` (same copy step that runs after a successful build).
+        Use after a manual Hugo build or if the preview volume was reset.
+      operationId: refreshPreview
+      responses:
+        '200':
+          description: Preview directory updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreviewSyncResult'
+        '400':
+          description: Source public/ missing or empty
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreviewSyncResult'
+        '503':
+          description: PREVIEW_DIR is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/v1/publish:
     post:
@@ -1118,6 +1168,8 @@ components:
         duration:
           type: string
           example: 312ms
+        preview:
+          $ref: '#/components/schemas/PreviewSyncResult'
 
     BuildErrorResponse:
       type: object
@@ -1139,6 +1191,47 @@ components:
         public_dir:
           type: string
         duration:
+          type: string
+
+    PreviewStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ready, empty, disabled]
+        preview_dir:
+          type: string
+        preview_url:
+          type: string
+          example: http://localhost:8081
+        files:
+          type: integer
+        has_index:
+          type: boolean
+        error:
+          type: string
+
+    PreviewSyncResult:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ready, failed]
+          example: ready
+        source_path:
+          type: string
+        preview_dir:
+          type: string
+        preview_url:
+          type: string
+          example: http://localhost:8081
+        files:
+          type: integer
+        duration:
+          type: string
+        error:
           type: string
 
     PublishRequest:

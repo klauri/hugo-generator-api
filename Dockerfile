@@ -28,7 +28,7 @@ COPY schemas /app/schemas
 COPY deploy/compose-site /app/default-site
 COPY deploy/api-entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/server /app/entrypoint.sh \
-  && mkdir -p /data/site /data/db /data/themes
+  && mkdir -p /data/site /data/db /data/themes /data/preview
 
 ENV HUGO_GEN_ADDR=:8080 \
     HUGO_SITE_ROOT=/data/site \
@@ -36,10 +36,12 @@ ENV HUGO_GEN_ADDR=:8080 \
     HUGO_GEN_SCHEMAS_DIR=/app/schemas \
     HUGO_GEN_THEMES_DIR=/data/themes \
     HUGO_BINARY=hugo \
-    PUBLISH_URL=http://publisher:8090
+    PUBLISH_URL=http://publisher:8090 \
+    PREVIEW_DIR=/data/preview \
+    PREVIEW_URL=http://localhost:8081
 
 EXPOSE 8080
-VOLUME ["/data/site", "/data/db", "/data/themes"]
+VOLUME ["/data/site", "/data/db", "/data/themes", "/data/preview"]
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["/app/server"]

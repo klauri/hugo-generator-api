@@ -38,10 +38,11 @@ Related concepts used by the API today:
 
 See [TASKS.md](./TASKS.md) for goals and remaining work.
 
-## Quick start (Docker Compose — API + R2 publisher)
+## Quick start (Docker Compose — API + preview + publisher + MCP + agent)
 
 ```bash
 cp .env.example .env          # set R2_* credentials
+ollama pull qwen2.5           # host Ollama model used by the agent
 docker compose up -d --build
 ```
 
@@ -49,10 +50,19 @@ docker compose up -d --build
 |-----|---------|
 | http://localhost:8080/health | API health |
 | http://localhost:8080/swagger | Swagger UI |
+| http://localhost:8081/ | Built site preview (nginx) |
 | http://localhost:8090/healthz | Publisher health |
+| http://localhost:3100/mcp | MCP remote server (Streamable HTTP) |
+| http://localhost:3200/ | Ollama agent chat UI |
+| http://localhost:3200/v1/chat | Agent chat API |
+
+MCP source: [`mcp/`](./mcp/). Agent (Ollama ↔ MCP bridge): [`agent/`](./agent/).
+
+Cursor can still use MCP directly at `http://localhost:3100/mcp`. The agent is for chatting with a local Ollama model that calls those same tools.
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/build
+# open http://localhost:8081/
 curl -s -X POST http://localhost:8080/api/v1/publish -d '{}'
 ```
 
@@ -73,6 +83,8 @@ go run ./cmd/server
 | `HUGO_GEN_THEMES_DIR` | On-disk Theme library root | `./theme-library` |
 | `HUGO_BINARY` | Hugo CLI path for `POST /api/v1/build` | `hugo` on `PATH` |
 | `PUBLISH_URL` | Publisher base URL for `POST /api/v1/publish` | _(unset; Compose sets `http://publisher:8090`)_ |
+| `PREVIEW_DIR` | Mirror of `public/` for preview nginx | _(unset; Compose sets `/data/preview`)_ |
+| `PREVIEW_URL` | Browser URL returned for preview | _(optional; Compose sets `http://localhost:8081`)_ |
 
 - Health: `GET /health`
 - Swagger UI: `GET /swagger`
@@ -99,10 +111,11 @@ Full stack (API + publisher) via Compose — see Quick start above and [docs/PUB
 ```bash
 docker compose up -d --build
 curl -s -X POST http://localhost:8080/api/v1/build
+# Preview: http://localhost:8081/
 curl -s -X POST http://localhost:8080/api/v1/publish -d '{}'
 ```
 
-Swagger documents `POST /api/v1/publish` at `/swagger`.
+Swagger documents `POST /api/v1/publish` and preview endpoints at `/swagger`.
 
 ## Theme import
 

@@ -1,12 +1,16 @@
-# Hugo Generator API — full Compose stack (API + R2 publisher)
+# Hugo Generator API — full Compose stack (API + preview + publisher + MCP + agent)
 #
 # Quick start:
 #   cp .env.example .env   # fill R2_* values
+#   ollama pull qwen2.5    # host Ollama model for the agent
 #   docker compose up -d --build
 #   curl -s http://localhost:8080/health
 #   open http://localhost:8080/swagger
 #   curl -s -X POST http://localhost:8080/api/v1/build
+#   open http://localhost:8081/          # site preview
 #   curl -s -X POST http://localhost:8080/api/v1/publish -d '{}'
+#   curl -s http://localhost:3100/health # MCP remote server
+#   open http://localhost:3200/          # Ollama agent chat UI
 #
 # Bind-mount your own Hugo site (content + public + themes):
 #   HUGO_SITE_ROOT=./path/to/site docker compose up -d --build
@@ -25,6 +29,8 @@ volumes:
   site_data:
   api_db:
   theme_library:
+  # Snapshot of public/ served by the preview nginx
+  preview_data:
 
 services:
   api:
@@ -50,10 +56,13 @@ services:
       # Always use the in-stack publisher (do not rely on host .env PUBLISH_URL).
       PUBLISH_URL: http://publisher:8090
       PUBLISH_TIMEOUT: ${PUBLISH_TIMEOUT:-30m}
+      PREVIEW_DIR: /data/preview
+      PREVIEW_URL: http://localhost:${PREVIEW_HOST_PORT:-8081}
     volumes:
       - ${HUGO_SITE_ROOT:-site_data}:/data/site
       - api_db:/data/db
       - theme_library:/data/themes
+      - preview_data:/data/preview
     depends_on:
       publisher:
         condition: service_healthy
@@ -63,6 +72,27 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  preview:
+    build:
+      context: ./deploy/preview
+    image: hugo-preview-nginx:local
+    restart: unless-stopped
+    networks:
+      - hugo-gen
+    ports:
+      - "${PREVIEW_HOST_PORT:-8081}:80"
+    volumes:
+      - preview_data:/usr/share/nginx/html:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
 
   publisher:
     build:
@@ -99,3 +129,75 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+
+  mcp:
+    build:
+      context: ./mcp
+      dockerfile: Dockerfile
+    image: hugo-generator-mcp:local
+    restart: unless-stopped
+    networks:
+      - hugo-gen
+    ports:
+      - "${MCP_HOST_PORT:-3100}:3100"
+    environment:
+      PORT: "3100"
+      # In-stack API (do not point at host.docker.internal when running in Compose).
+      HUGO_API_BASE_URL: http://api:8080
+      MCP_API_KEY: ${MCP_API_KEY:-}
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3100/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  agent:
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    image: hugo-generator-agent:local
+    restart: unless-stopped
+    networks:
+      - hugo-gen
+    ports:
+      - "${AGENT_HOST_PORT:-3200}:3200"
+    environment:
+      PORT: "3200"
+      MCP_URL: http://mcp:3100/mcp
+      MCP_API_KEY: ${MCP_API_KEY:-}
+      HUGO_API_BASE_URL: http://api:8080
+      HUGO_SITE_ROOT: /data/site
+      HUGO_GEN_THEMES_DIR: /data/themes
+      HUGO_GEN_DB: /data/db/hugo-schemas.db
+      HUGO_VERSION: ${HUGO_VERSION:-0.139.4}
+      PREVIEW_URL: http://localhost:${PREVIEW_HOST_PORT:-8081}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5}
+      AGENT_MAX_TOOL_ROUNDS: ${AGENT_MAX_TOOL_ROUNDS:-10}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mcp:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3200/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

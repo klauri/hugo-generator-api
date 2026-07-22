@@ -55,7 +55,7 @@ Already in place for **G1** (partial):
 - [x] Publisher Docker image + HTTP + Compose (**T4.2–T4.4**)
 - [x] API publish trigger (`POST /api/v1/publish`) (**T4.5**)
 - [x] Document publish API in OpenAPI/Swagger (**T4.5-docs**)
-
+- [x] Built-site preview via shared volume + nginx (`POST /api/v1/build` syncs preview; Compose `preview` service)
 ---
 
 ## Tasks
@@ -106,6 +106,7 @@ Already in place for **G1** (partial):
 | T4.4 | Add Compose service for the publisher: mount build output volume (and optional S3-pull if build artifacts live in object storage); wire network/secrets for R2 | G4 | Done (`compose.yaml`, `.env.example`, `compose.secrets.yaml`) |
 | T4.5 | API (or orchestrator) `POST /api/v1/publish` (or equivalent): after build, request the publisher container to sync; return status / logs summary | G4 | Done (`POST /api/v1/publish`, `PUBLISH_URL`) |
 | T4.5-docs | Document `POST /api/v1/publish` in OpenAPI / Swagger UI (`internal/openapi/openapi.yaml`) | G4 | Done |
+| T4.5-preview | Preview built site: mirror `public/` → shared volume; Compose nginx; `GET`/`POST /api/v1/preview` | G1, G4 | Done (`internal/preview`, `deploy/preview`, Compose `preview`) |
 | T4.6 | Support build-output source as local path **or** S3-compatible location before R2 sync (same “copy whatever is in the build directory” semantics) | G4 | Todo |
 | T4.7 | Document publish flow in README (Compose, env vars, publish request, R2 public URL / custom domain notes) | G4 | Todo |
 | T4.8 | Smoke test: build → publish → assert expected objects exist in R2 (or LocalStack/MinIO stand-in in CI) | G4 | Todo |
